@@ -1,0 +1,58 @@
+name: AI Run
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: ai-run
+  cancel-in-progress: false
+jobs:
+  serve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      API_KEY: ${{ secrets.API_KEY }}
+      MODEL: ggml-org/gemma-4-E2B-it-GGUF
+    steps:
+      - name: Check API key
+        run: test -n "$API_KEY" || { echo "::error::Add the API_KEY secret first"; exit 1; }
+      - name: Start model
+        run: |
+          docker run -d --name ai -p 8080:8080 ghcr.io/ggml-org/llama.cpp:server \
+            -hf "$MODEL" --host 0.0.0.0 --port 8080 --api-key "$API_KEY" \
+            --ctx-size 4096 --parallel 1 --reasoning-budget 0
+          for i in $(seq 180); do
+            curl -sf localhost:8080/health && exit 0
+            [ "$(docker inspect -f '{{.State.Running}}' ai)" = true ] || break
+            sleep 5
+          done
+          docker logs ai
+          echo "::error::Model did not start"; exit 1
+      - name: Open tunnel and publish URL
+        run: |
+          curl -sfLo cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x cloudflared
+          nohup ./cloudflared tunnel --url http://localhost:8080 > tunnel.log 2>&1 &
+          for i in $(seq 30); do
+            URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' tunnel.log | head -1 || true)
+            [ -n "$URL" ] && break; sleep 2
+          done
+          [ -n "$URL" ] || { cat tunnel.log; exit 1; }
+          cat > publish.sh <<'SH'
+          d=$(mktemp -d); cd "$d"; git init -q; git checkout -qb server-url
+          echo "$1" > url.txt; git add url.txt
+          git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -qm url
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" server-url
+          SH
+          bash publish.sh "$URL"
+      - name: Keep running (cancel to stop)
+        run: |
+          end=$((SECONDS + 20400))
+          while [ $SECONDS -lt $end ]; do
+            curl -sf localhost:8080/health > /dev/null || { docker logs --tail 50 ai; exit 1; }
+            sleep 60
+          done
+      - name: Mark offline
+        if: always()
+        run: test ! -f publish.sh || bash publish.sh offline
